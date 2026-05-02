@@ -596,3 +596,50 @@ func TestCommentTriggerMentionAssigneeDoneIssue(t *testing.T) {
 		t.Errorf("expected 1 pending task after @mention of assignee on done issue, got %d", n)
 	}
 }
+
+// TestCommentTriggerMentionNoCoalescing verifies that rapid-fire @mentions do
+// NOT coalesce into a single task. Mentions are explicit invocations and
+// dropping them drops the trigger_comment_id state, leaving the agent blind
+// to the dropped comment's context.
+func TestCommentTriggerMentionNoCoalescing(t *testing.T) {
+        agentID := getAgentID(t)
+        // Issue is not assigned to the agent, so on_comment doesn't fire.
+        issueID := createIssue(t, "Mention no coalescing test")
+        t.Cleanup(func() {
+                clearTasks(t, issueID)
+                resp := authRequest(t, "DELETE", "/api/issues/"+issueID, nil)
+                resp.Body.Close()
+        })
+
+        // Post two explicit mentions rapidly.
+        content := fmt.Sprintf("[@Agent](mention://agent/%s) first", agentID)
+        c1 := postComment(t, issueID, content, nil)
+
+        content2 := fmt.Sprintf("[@Agent](mention://agent/%s) second", agentID)
+        c2 := postComment(t, issueID, content2, nil)
+
+        if n := countPendingTasks(t, issueID); n != 2 {
+                t.Fatalf("expected 2 pending tasks (no coalescing for mentions), got %d", n)
+        }
+
+        // Verify both tasks have distinct trigger_comment_ids matching the comments.
+        rows, err := testPool.Query(context.Background(),
+                `SELECT trigger_comment_id::text FROM agent_task_queue WHERE issue_id = $1 ORDER BY created_at ASC`, issueID)
+        if err != nil {
+                t.Fatalf("query failed: %v", err)
+        }
+        defer rows.Close()
+
+        var triggers []string
+        for rows.Next() {
+                var tid string
+                if err := rows.Scan(&tid); err != nil {
+                        t.Fatalf("scan failed: %v", err)
+                }
+                triggers = append(triggers, tid)
+        }
+
+        if len(triggers) != 2 || triggers[0] != c1 || triggers[1] != c2 {
+                t.Errorf("expected trigger_comment_ids [%s, %s], got %v", c1, c2, triggers)
+        }
+}
